@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: urban-company-discovery
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: OPENAI_MODEL
+        value: gpt-4o-mini
+      - key: SYNC_INTERVAL_MINUTES
+        value: "360"
+      # Optional: Add OPENAI_API_KEY and DATABASE_URL in the Render Dashboard Environment tab
