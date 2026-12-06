@@ -381,6 +381,25 @@ def analyze_records(
     errors = 0
     model_used = settings.OPENAI_MODEL if client else "local-nlp-analyzer"
 
+    # Compute semantic embeddings in batches. The prior implementation defined an
+    # OpenAI embedding helper but always stored local hashing vectors, so clustering
+    # never received the configured semantic embeddings.
+    embedding_map: Dict[int, List[float]] = {}
+    if client and records:
+        for offset in range(0, len(records), 100):
+            batch = records[offset : offset + 100]
+            try:
+                response = client.embeddings.create(
+                    model=settings.OPENAI_EMBEDDING_MODEL,
+                    input=[(r.cleaned_text or r.title or " ")[:4000] for r in batch],
+                )
+                for item in response.data:
+                    if 0 <= item.index < len(batch):
+                        embedding_map[batch[item.index].id] = [float(v) for v in item.embedding]
+            except Exception:
+                # Fall back per record to deterministic local embeddings below.
+                continue
+
     existing_map = (
         {a.feedback_id: a for a in db.query(FeedbackAnalysis).all()} if reanalyze else {}
     )
@@ -426,7 +445,7 @@ def analyze_records(
             analysis.confidence_score = float(res.get("confidence_score", 0.72))
             analysis.ai_model_used = res.get("ai_model_used", model_used)
             analysis.analyzed_at = datetime.utcnow()
-            analysis.embedding_json = res.get("embedding") or compute_local_embedding(rec.cleaned_text)
+            analysis.embedding_json = embedding_map.get(rec.id) or res.get("embedding") or compute_local_embedding(rec.cleaned_text)
             processed += 1
             if processed % 500 == 0:
                 db.commit()

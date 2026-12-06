@@ -170,11 +170,25 @@ def discover_and_cluster_themes(db: Session, is_synthetic: bool = False) -> List
     if len(unassigned) >= 3:
         sample_unassigned = unassigned[:1500]
         n_clusters = min(3, max(1, len(sample_unassigned) // 3))
-        try:
-            u_vec = TfidfVectorizer(ngram_range=(1, 2), stop_words="english", max_features=128)
-            mat = u_vec.fit_transform([r.cleaned_text for r, _ in sample_unassigned]).toarray()
-        except Exception:
-            mat = np.zeros((0, 1))
+        # Prefer stored OpenAI semantic embeddings when every member has a
+        # compatible vector. Fall back to TF-IDF for mixed/missing embeddings.
+        vectors = [a.embedding_json for _, a in sample_unassigned]
+        use_embeddings = bool(vectors) and all(
+            isinstance(v, list) and len(v) > 0 and len(v) == len(vectors[0])
+            for v in vectors
+        )
+        if use_embeddings:
+            try:
+                mat = np.asarray(vectors, dtype=float)
+                use_embeddings = mat.ndim == 2 and np.isfinite(mat).all() and np.any(mat)
+            except (TypeError, ValueError):
+                use_embeddings = False
+        if not use_embeddings:
+            try:
+                u_vec = TfidfVectorizer(ngram_range=(1, 2), stop_words="english", max_features=128)
+                mat = u_vec.fit_transform([r.cleaned_text for r, _ in sample_unassigned]).toarray()
+            except Exception:
+                mat = np.zeros((0, 1))
         if mat.shape[0] >= n_clusters and np.any(mat):
             km = KMeans(n_clusters=n_clusters, random_state=42, n_init=5)
             labels = km.fit_predict(mat)
@@ -186,8 +200,11 @@ def discover_and_cluster_themes(db: Session, is_synthetic: bool = False) -> List
                 sub_texts = [m[0].cleaned_text for m in members]
                 try:
                     sub_vec = TfidfVectorizer(ngram_range=(1, 2), stop_words="english", max_features=8)
-                    sub_vec.fit(sub_texts)
-                    top_terms = list(sub_vec.get_feature_names_out())[:4]
+                    sub_matrix = sub_vec.fit_transform(sub_texts)
+                    term_scores = np.asarray(sub_matrix.mean(axis=0)).ravel()
+                    feature_names = sub_vec.get_feature_names_out()
+                    top_indices = term_scores.argsort()[::-1][:4]
+                    top_terms = [feature_names[i] for i in top_indices]
                 except Exception:
                     top_terms = ["Customer Experience"]
                 emerging_clusters.append(

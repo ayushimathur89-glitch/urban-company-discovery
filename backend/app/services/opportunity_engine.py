@@ -1,123 +1,26 @@
-"""Opportunity Discovery & Weighted Prioritization Engine (90-Day Repeat Booking Focus)."""
+"""Evidence-led opportunity discovery from observed customer themes.
 
+This module deliberately contains no fixed opportunity catalogue. Candidate opportunities
+are generated from the current, deduplicated feedback clusters and their linked records.
+Scores describe public-feedback evidence and retention relevance proxies; they are not
+estimates of actual 90-day booking lift or market prevalence.
+"""
+from collections import Counter
 from datetime import datetime
-from typing import Any, Dict, List
+import json
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from openai import OpenAI
 from sqlalchemy.orm import Session, defer
 
-from ..models import FeedbackAnalysis, FeedbackRecord, Opportunity, ThemeCluster
-
-
-OPPORTUNITY_BLUEPRINTS: List[Dict[str, Any]] = [
-    {
-        "title": "One-Tap 'Rebook My Trusted Pro' + Continuity Guarantee",
-        "match_keywords": ["same technician", "same person", "rebook", "favorite", "inconsistent", "hit or miss", "lottery", "different person"],
-        "customer_problem": "Customers experience sharp quality variance ('lottery') across bookings and cannot reliably rebook a past technician they liked, pushing them to save the technician's personal phone number.",
-        "target_segment": "Repeat-eligible first-time customers & Salon/AC/Cleaning users (Days 14–90 post-booking)",
-        "current_workaround": "Taking the technician's personal mobile number during the visit or asking on society WhatsApp groups.",
-        "unmet_need": "Continuity of trust with a vetted individual professional without sacrificing platform convenience or safety.",
-        "proposed_intervention": "Surface a prominent 'Book Priya / Rajesh Again' card on the home screen & post-service receipt with live calendar visibility, priority slot matching, and a continuity badge.",
-        "expected_90d_repeat_impact": "Reduces off-platform disintermediation and lowers anxiety of getting an inconsistent partner on the 2nd booking.",
-        "is_hypothesis": True,
-        "research_gaps": [
-            "Measure % of churned 2nd bookings caused by partner unavailability vs price.",
-            "Test whether partner utilization allows holding preferred-pro slots.",
-        ],
-        "validation_experiment": "4-week A/B test on Salon & AC Repair users showing 'Rebook Same Pro' card at Day 21 and checkout.",
-        "success_metric": "+90-day repeat booking rate lift & reduction in off-platform leakage.",
-        "base_repeat_influence": 92.0,
-        "base_feasibility": 78.0,
-    },
-    {
-        "title": "Upfront Itemized Estimate Lock & Spare-Part Price Shield",
-        "match_keywords": ["extra charge", "additional charge", "overcharged", "spare part", "inflated", "upsell", "visiting charge", "hidden", "expensive"],
-        "customer_problem": "Surprise add-ons, aggressive technician upsells, and opaque spare-part markups during Service Delivery create price shock and destroy trust after the first booking.",
-        "target_segment": "AC & Appliance Repair, Plumbing, and Electrical customers",
-        "current_workaround": "Refusing repair after inspection, paying visiting fee, and calling a local technician for actual work.",
-        "unmet_need": "Predictable, transparent total cost before technician dispatch and verified OEM spare-part pricing.",
-        "proposed_intervention": "Introduce standardized diagnostic price caps, in-app customer approval of itemized spare-part rate cards before installation, and a 'No Surprise Bill' price-match guarantee.",
-        "expected_90d_repeat_impact": "Eliminates the #1 acute trust-breaker in appliance repair so customers return for subsequent home needs.",
-        "is_hypothesis": True,
-        "research_gaps": [
-            "Quantify 90-day repeat rate difference between bookings with zero add-ons vs >30% upsell variance.",
-        ],
-        "validation_experiment": "Pilot mandatory digital itemized quote approval + MRP spare-part verification in 2 metro zones for AC/Fridge repair.",
-        "success_metric": "Post-service price-complaint rate & 90-day repeat rate in Appliance Repair.",
-        "base_repeat_influence": 88.0,
-        "base_feasibility": 70.0,
-    },
-    {
-        "title": "Digital Home Maintenance Log, Warranty Vault & Smart Reminders",
-        "match_keywords": ["warranty", "guarantee", "follow up", "follow-up", "reminder", "history", "maintenance", "schedule", "stopped working"],
-        "customer_problem": "Once a service ends, customers have no visibility into service history, filter/gas/warranty expiry, or when the next preventive service is due—so they wait for breakdowns and call whoever is closest.",
-        "target_segment": "Homeowners, families, AC/RO/Cleaning customers",
-        "current_workaround": "Forgetting service dates, keeping paper invoices, or searching Google/Justdial only when something breaks.",
-        "unmet_need": "Automated household maintenance memory, clear warranty countdowns, and timely preventive nudges.",
-        "proposed_intervention": "Launch 'My Home Care Passbook' storing every appliance/room service history, active 30/90-day warranty badge, and personalized 45–90 day preventive reminders with 1-tap rebooking.",
-        "expected_90d_repeat_impact": "Converts reactive breakdown-driven demand into predictable 60–90 day recurring bookings.",
-        "is_hypothesis": True,
-        "research_gaps": [
-            "Validate optimal reminder timing per category (Salon 30d, Cleaning 60d, AC 90d) via cohort analysis.",
-        ],
-        "validation_experiment": "Trigger WhatsApp + in-app 'Your Bathroom/AC Warranty & Next Recommended Care' passbook at Day 30 and Day 60.",
-        "success_metric": "90-day repeat conversion from reminder notifications & cross-category attach rate.",
-        "base_repeat_influence": 90.0,
-        "base_feasibility": 85.0,
-    },
-    {
-        "title": "Human-Backed Dispute Escalation & Instant Warranty Rework SLA",
-        "match_keywords": ["refund", "chatbot", "bot", "customer support", "customer care", "damaged", "broke", "broken", "no resolution", "complaint"],
-        "customer_problem": "Automated chatbot loops, slow refund cycles, and unaddressed appliance damage drive permanent churn and vocal public complaints.",
-        "target_segment": "Customers experiencing rework, damage, or cancellation issues",
-        "current_workaround": "Posting on Reddit, Twitter, Consumer Court, or PissedConsumer to get human escalation, then uninstalling.",
-        "unmet_need": "Fast, empathetic human resolution and credible damage/rework protection.",
-        "proposed_intervention": "Auto-route any 1–2 star rating, warranty claim, or damage flag within 15 minutes to a human Resolution Specialist with instant rework dispatch or wallet refund authority.",
-        "expected_90d_repeat_impact": "Recovers high-intent customers at the exact moment of churn risk (service recovery paradox).",
-        "is_hypothesis": True,
-        "research_gaps": [
-            "Measure 90-day repeat recovery rate for customers who receive <2hr human resolution vs bot flow.",
-        ],
-        "validation_experiment": "A/B test bypassing chatbot for all warranty/damage tickets in high-AOV categories.",
-        "success_metric": "CSAT after resolution, ticket-to-rebook rate within 90 days.",
-        "base_repeat_influence": 84.0,
-        "base_feasibility": 68.0,
-    },
-    {
-        "title": "Flexible 90-Day Cross-Category Home Care Subscriptions & Bundles",
-        "match_keywords": ["expensive", "every month", "regular", "package", "subscription", "bundle", "local", "cheaper", "plus"],
-        "customer_problem": "Per-visit pricing feels expensive compared to local providers for recurring needs (salon, cleaning, pest, RO), leading price-sensitive households to reserve UC only for rare emergencies.",
-        "target_segment": "Multi-service urban households & repeat Salon/Cleaning users",
-        "current_workaround": "Using UC once for deep cleaning/AC, then using local maids/parlours/WhatsApp technicians for routine upkeep.",
-        "unmet_need": "Predictable bundled value across multiple household categories within a 90-day window.",
-        "proposed_intervention": "Offer customizable 90-day 'Home & Self-Care Credits' or quarterly combo bundles (e.g., Cleaning + Pest + Salon or AC + RO AMC) with locked member rates and rollover credits.",
-        "expected_90d_repeat_impact": "Directly anchors cross-category repeat usage inside the 90-day window via prepaid value & lower per-visit friction.",
-        "is_hypothesis": True,
-        "research_gaps": [
-            "Determine willingness-to-pay and optimal bundle pairings across Indian metro households.",
-        ],
-        "validation_experiment": "Offer a 90-day 2-service Starter Bundle at checkout completion for first-time bookers.",
-        "success_metric": "Bundle attach rate & 90-day multi-category repeat rate.",
-        "base_repeat_influence": 94.0,
-        "base_feasibility": 74.0,
-    },
-    {
-        "title": "Slot Reliability Guarantee & Proactive Backup Dispatch",
-        "match_keywords": ["late", "cancelled", "canceled", "rescheduled", "no show", "didn't arrive", "no slot", "unavailable"],
-        "customer_problem": "Last-minute partner cancellations and uncommunicated delays waste customer time and break trust on time-sensitive bookings.",
-        "target_segment": "Working professionals & urgent repair bookers",
-        "current_workaround": "Abandoning UC mid-day and calling a society guard/WhatsApp group technician.",
-        "unmet_need": "Dependable arrival windows and automatic backup fulfillment if a partner drops out.",
-        "proposed_intervention": "Predictive partner drop-off scoring 2 hours pre-slot with automated standby backup assignment + instant delay credit if arrival exceeds +20 mins.",
-        "expected_90d_repeat_impact": "Protects baseline convenience—the primary reason urban customers pay a premium over local technicians.",
-        "is_hypothesis": True,
-        "research_gaps": [
-            "Correlate late/rescheduled first bookings with 90-day non-return telemetry.",
-        ],
-        "validation_experiment": "Auto-dispatch standby pro + proactive ETA SMS in high-cancellation pin codes.",
-        "success_metric": "On-time arrival rate & cancellation-cohort 90-day repeat rate.",
-        "base_repeat_influence": 80.0,
-        "base_feasibility": 65.0,
-    },
-]
+from ..config import settings
+from ..models import (
+    FeedbackAnalysis,
+    FeedbackRecord,
+    FeedbackThemeLink,
+    Opportunity,
+    ThemeCluster,
+)
 
 
 def _score_opportunity(
@@ -125,9 +28,9 @@ def _score_opportunity(
     repeat_influence: float,
     evidence_strength: float,
     frequency: float,
-    feasibility: float,
+    feasibility: float = 50.0,
 ) -> float:
-    """Weighted score out of 100: 25% Pain + 30% Repeat + 20% Evidence + 15% Frequency + 10% Feasibility."""
+    """Weighted evidence score; feasibility stays neutral until product review."""
     score = (
         0.25 * pain_intensity
         + 0.30 * repeat_influence
@@ -138,104 +41,289 @@ def _score_opportunity(
     return round(min(100.0, max(0.0, score)), 1)
 
 
+def _most_common(values: Sequence[str], fallback: str) -> str:
+    cleaned = [str(v).strip() for v in values if v and str(v).strip()]
+    return Counter(cleaned).most_common(1)[0][0] if cleaned else fallback
+
+
+def _synthesise_opportunity(
+    theme: ThemeCluster,
+    members: Sequence[Tuple[FeedbackRecord, FeedbackAnalysis]],
+    category_counts: Counter,
+) -> Dict[str, Any]:
+    """Use an LLM to turn a discovered theme into a testable hypothesis.
+
+    Every synthesis is constrained to supplied evidence. If the LLM is unavailable or
+    returns invalid output, a conservative evidence-derived fallback is used.
+    """
+    categories = [f"{name} ({count})" for name, count in category_counts.most_common(3)]
+    sample = []
+    for record, analysis in members[:7]:
+        sample.append({
+            "feedback_id": record.id,
+            "platform": record.platform,
+            "service_category": analysis.service_category,
+            "sentiment": analysis.sentiment,
+            "rating": record.rating,
+            "text": (record.cleaned_text or "")[:700],
+            "pain_point": analysis.pain_point,
+            "unmet_needs": analysis.unmet_needs_json or [],
+            "alternative": analysis.competitor_or_alternative,
+            "repurchase_intention": analysis.repurchase_intention,
+            "churn_signals": analysis.churn_signals_json or [],
+            "retention_drivers": analysis.retention_drivers_json or [],
+        })
+
+    fallback_need = _most_common(
+        [need for _, a in members for need in (a.unmet_needs_json or [])],
+        _most_common(
+            [a.pain_point for _, a in members if a.pain_point and a.pain_point.lower() not in {"none", "none reported"}],
+            "A more predictable and dependable service experience",
+        ),
+    )
+    fallback_category = category_counts.most_common(1)[0][0] if category_counts else "the relevant service"
+    fallback_workaround = _most_common(
+        [a.competitor_or_alternative for _, a in members if a.competitor_or_alternative != "None mentioned"],
+        "No consistent workaround is explicitly stated in the available feedback.",
+    )
+    fallback = {
+        "title": f"Improve {theme.name.lower()}",
+        "customer_problem": theme.description or f"Customers repeatedly describe friction related to {theme.name.lower()}.",
+        "target_segment": f"Customers discussing {fallback_category}; refine the segment with internal booking data.",
+        "current_workaround": fallback_workaround,
+        "unmet_need": fallback_need,
+        "proposed_intervention": (
+            f"Prototype a focused intervention that addresses: {fallback_need}. "
+            "Validate the workflow with affected customers before scaling."
+        ),
+        "expected_90d_repeat_impact": (
+            "Hypothesis: resolving this friction may improve willingness to book again within 90 days. "
+            "The effect must be measured against internal booking cohorts."
+        ),
+        "validation_experiment": (
+            "Run moderated concept tests with customers represented in this theme, then pilot the strongest "
+            "solution against a comparable control cohort."
+        ),
+        "success_metric": "90-day repeat booking rate versus control; monitor resolution, cancellation and CSAT guardrails.",
+        "research_gaps": [
+            "Link this public-feedback theme to internal booking cohorts before estimating retention impact.",
+            "Validate the proposed unmet need with interviews or a targeted survey.",
+        ],
+    }
+
+    if not settings.has_openai():
+        return fallback
+
+    try:
+        client = OpenAI(api_key=settings.OPENAI_API_KEY)
+        prompt = {
+            "theme": {"name": theme.name, "description": theme.description},
+            "observed_service_categories": categories,
+            "evidence_records": sample,
+        }
+        response = client.chat.completions.create(
+            model=settings.OPENAI_MODEL,
+            response_format={"type": "json_object"},
+            temperature=0.15,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a senior product discovery researcher. Turn the supplied customer-feedback "
+                        "cluster into ONE testable product opportunity. Use only the evidence supplied. "
+                        "Do not invent demographics, customer counts, causal explanations, competitor behaviour, "
+                        "or measured retention impact. Distinguish explicit observations from hypotheses. "
+                        "If a workaround is not mentioned, say it is not evidenced. Return valid JSON only."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        "Return these exact string/list keys: title, customer_problem, target_segment, "
+                        "current_workaround, unmet_need, proposed_intervention, expected_90d_repeat_impact, "
+                        "validation_experiment, success_metric, research_gaps. Keep the proposal specific, "
+                        "actionable and falsifiable. Phrase 90-day impact as a hypothesis, not a fact. "
+                        "Do not claim public reviews represent all customers.\n"
+                        + json.dumps(prompt, ensure_ascii=False)
+                    ),
+                },
+            ],
+        )
+        parsed = json.loads(response.choices[0].message.content or "{}")
+        result = dict(fallback)
+        for key in fallback:
+            value = parsed.get(key)
+            if key == "research_gaps":
+                if isinstance(value, list):
+                    result[key] = [str(x).strip() for x in value if str(x).strip()][:8] or fallback[key]
+            elif isinstance(value, str) and value.strip():
+                result[key] = value.strip()
+        return result
+    except Exception:
+        # Do not fail the discovery pipeline because optional synthesis is unavailable.
+        return fallback
+
+
+def _evidence_scores(
+    members: Sequence[Tuple[FeedbackRecord, FeedbackAnalysis]],
+    total_unique: int,
+) -> Dict[str, float]:
+    count = len(members)
+    platforms = {r.platform for r, _ in members}
+    negative_or_mixed = sum(1 for _, a in members if a.sentiment in ("Negative", "Mixed"))
+    low_ratings = sum(1 for r, _ in members if r.rating is not None and r.rating <= 2)
+    explicit_churn = sum(
+        1 for _, a in members
+        if a.repurchase_intention in ("Low", "Churn / Will Not Return")
+        or bool(a.churn_signals_json)
+        or "Churn" in (a.journey_stages_json or [])
+    )
+    repeat_or_retention = sum(
+        1 for _, a in members
+        if "Repeat Purchase" in (a.journey_stages_json or [])
+        or bool(a.retention_drivers_json)
+        or a.repurchase_intention in ("High", "Medium")
+    )
+
+    pain = min(100.0, (
+        55.0 * (negative_or_mixed / max(1, count))
+        + 25.0 * (low_ratings / max(1, count))
+        + 20.0 * min(1.0, (negative_or_mixed + low_ratings) / max(1.0, count))
+    ))
+    retention_relevance = min(100.0, (
+        70.0 * (explicit_churn / max(1, count))
+        + 30.0 * (repeat_or_retention / max(1, count))
+    ))
+    evidence = min(100.0, (
+        55.0 * min(1.0, len(platforms) / 4.0)
+        + 30.0 * min(1.0, count / 8.0)
+        + 15.0 * min(1.0, len({(r.platform, r.author) for r, _ in members}) / 8.0)
+    ))
+    frequency = min(100.0, (count / max(1, total_unique)) / 0.20 * 100.0)
+
+    return {
+        "pain": round(pain, 1),
+        "retention": round(retention_relevance, 1),
+        "evidence": round(evidence, 1),
+        "frequency": round(frequency, 1),
+        # Not inferable from public feedback; neutral placeholder, excluded from ranking variance.
+        "feasibility": 50.0,
+    }
+
+
 def generate_opportunities(db: Session, is_synthetic: bool = False) -> List[Opportunity]:
-    """Translate analyzed customer evidence into ranked, traceable Product Opportunities."""
+    """Generate opportunities from discovered theme clusters, not a fixed idea catalogue."""
     data_mode = "synthetic" if is_synthetic else "real"
     db.query(Opportunity).filter(Opportunity.data_mode == data_mode).delete(synchronize_session=False)
     db.commit()
     db.expire_all()
 
-    rows = (
-        db.query(FeedbackRecord, FeedbackAnalysis)
-        .join(FeedbackAnalysis, FeedbackAnalysis.feedback_id == FeedbackRecord.id)
-        .options(defer(FeedbackAnalysis.embedding_json))
+    total_unique = (
+        db.query(FeedbackRecord)
         .filter(
             FeedbackRecord.is_synthetic == is_synthetic,
             FeedbackRecord.is_duplicate == False,  # noqa: E712
         )
-        .all()
+        .count()
     )
-    if not rows:
+    if total_unique == 0:
         return []
 
-    total = len(rows)
+    themes = (
+        db.query(ThemeCluster)
+        .filter(ThemeCluster.data_mode == data_mode)
+        .order_by(ThemeCluster.mention_count.desc())
+        .all()
+    )
     created: List[Opportunity] = []
 
-    for bp in OPPORTUNITY_BLUEPRINTS:
-        matched = []
-        for rec, analysis in rows:
-            blob = f"{rec.title} {rec.cleaned_text} {analysis.pain_point} {' '.join(analysis.unmet_needs_json or [])}".lower()
-            if any(kw in blob for kw in bp["match_keywords"]):
-                matched.append((rec, analysis))
-
-        if not matched:
+    for theme in themes:
+        rows = (
+            db.query(FeedbackRecord, FeedbackAnalysis)
+            .join(FeedbackAnalysis, FeedbackAnalysis.feedback_id == FeedbackRecord.id)
+            .join(FeedbackThemeLink, FeedbackThemeLink.feedback_id == FeedbackRecord.id)
+            .filter(
+                FeedbackThemeLink.theme_id == theme.id,
+                FeedbackRecord.is_synthetic == is_synthetic,
+                FeedbackRecord.is_duplicate == False,  # noqa: E712
+            )
+            .options(defer(FeedbackAnalysis.embedding_json))
+            .all()
+        )
+        # Small, single-record clusters are useful research signals, but not yet opportunities.
+        if len(rows) < 2:
             continue
 
-        unique_platforms = {r.platform for r, _ in matched}
-        neg_or_mixed = sum(1 for _, a in matched if a.sentiment in ("Negative", "Mixed"))
-        churn_linked = sum(
-            1 for _, a in matched
-            if a.repurchase_intention in ("Low", "Churn / Will Not Return") or "Churn" in (a.journey_stages_json or [])
+        platforms = {r.platform for r, _ in rows}
+        category_counts = Counter(a.service_category for _, a in rows if a.service_category)
+        scores = _evidence_scores(rows, total_unique)
+        overall = _score_opportunity(
+            scores["pain"], scores["retention"], scores["evidence"],
+            scores["frequency"], scores["feasibility"],
         )
+        distinct_authors = len({(r.platform, r.author) for r, _ in rows})
+        root_causes = [a.root_cause for _, a in rows if a.root_cause_supported and a.root_cause]
+        synthesized = _synthesise_opportunity(theme, rows, category_counts)
 
-        pain_intensity = round(min(100.0, 45.0 + (neg_or_mixed / len(matched)) * 40.0 + (churn_linked / len(matched)) * 15.0), 1)
-        freq_score = round(min(100.0, (len(matched) / max(1.0, total * 0.35)) * 100.0), 1)
-        evidence_strength = round(min(100.0, (min(len(unique_platforms), 5) / 5.0) * 65.0 + (min(len(matched), 12) / 12.0) * 35.0), 1)
-        repeat_influence = bp["base_repeat_influence"]
-        feasibility = bp["base_feasibility"]
-
-        overall = _score_opportunity(pain_intensity, repeat_influence, evidence_strength, freq_score, feasibility)
-
-        if len(unique_platforms) >= 3 and len(matched) >= 4:
-            conf_level = "High"
-            conf_score = round(evidence_strength / 100.0, 2)
-        elif len(unique_platforms) >= 2 and len(matched) >= 2:
-            conf_level = "Medium"
-            conf_score = round(evidence_strength / 100.0, 2)
+        if len(platforms) >= 3 and len(rows) >= 5 and scores["evidence"] >= 65:
+            confidence_level = "High"
+        elif len(platforms) >= 2 and len(rows) >= 3:
+            confidence_level = "Medium"
         else:
-            conf_level = "Low"
-            conf_score = round(evidence_strength / 100.0, 2)
+            confidence_level = "Low"
+        confidence_score = round(min(1.0, (
+            0.50 * min(1.0, len(platforms) / 3.0)
+            + 0.30 * min(1.0, len(rows) / 8.0)
+            + 0.20 * min(1.0, len(root_causes) / 3.0)
+        )), 2)
 
-        quotes = [
+        quotations = [
             {
                 "feedback_id": r.id,
                 "platform": r.platform,
                 "sentiment": a.sentiment,
                 "service_category": a.service_category,
-                "text": r.cleaned_text[:300],
+                "text": (r.cleaned_text or "")[:340],
                 "source_url": r.source_url,
             }
-            for r, a in matched[:5]
+            for r, a in rows[:6]
         ]
+        research_gaps = list(synthesized.get("research_gaps") or [])
+        if len(platforms) < 3:
+            research_gaps.append("Evidence spans fewer than three independent platforms; seek corroboration.")
+        if distinct_authors < len(rows):
+            research_gaps.append("Public author identities may be incomplete; unique-author counts are approximate.")
+        research_gaps.append(
+            "Public feedback cannot reveal silent churn or actual repeat-booking lift; validate with internal 90-day cohorts."
+        )
 
         opp = Opportunity(
-            title=bp["title"],
-            customer_problem=bp["customer_problem"],
-            target_segment=bp["target_segment"],
+            title=synthesized["title"][:255],
+            customer_problem=synthesized["customer_problem"],
+            target_segment=synthesized["target_segment"][:200],
             supporting_evidence_summary=(
-                f"Backed by {len(matched)} deduplicated customer records ({round(len(matched)/total*100, 1)}% of unique feedback) "
-                f"across {len(unique_platforms)} independent platforms ({', '.join(sorted(unique_platforms))}). "
-                f"Note: Frequency reflects public discussion volume, not validated revenue/churn prevalence."
+                f"Derived from theme '{theme.name}': {len(rows)} deduplicated analyzed records "
+                f"from {len(platforms)} platforms ({', '.join(sorted(platforms))}). "
+                f"Most represented categories: {', '.join(f'{k} ({v})' for k, v in category_counts.most_common(3)) or 'Not classified'}. "
+                "Counts describe this collected public-feedback sample, not customer-population prevalence."
             ),
-            supporting_feedback_ids_json=[r.id for r, _ in matched],
-            quotations_json=quotes,
-            current_workaround=bp["current_workaround"],
-            unmet_need=bp["unmet_need"],
-            proposed_intervention=bp["proposed_intervention"],
-            expected_90d_repeat_impact=bp["expected_90d_repeat_impact"],
-            confidence_level=conf_level,
-            confidence_score=conf_score,
-            is_hypothesis=bp["is_hypothesis"],
-            research_gaps_json=bp["research_gaps"] + [
-                "Requires internal cohort analysis of non-returning customers who left zero public feedback."
-            ],
-            validation_experiment=bp["validation_experiment"],
-            success_metric=bp["success_metric"],
-            pain_intensity_score=pain_intensity,
-            repeat_influence_score=repeat_influence,
-            evidence_strength_score=evidence_strength,
-            frequency_score=freq_score,
-            feasibility_score=feasibility,
+            supporting_feedback_ids_json=[r.id for r, _ in rows],
+            quotations_json=quotations,
+            current_workaround=synthesized["current_workaround"],
+            unmet_need=synthesized["unmet_need"],
+            proposed_intervention=synthesized["proposed_intervention"],
+            expected_90d_repeat_impact=synthesized["expected_90d_repeat_impact"],
+            confidence_level=confidence_level,
+            confidence_score=confidence_score,
+            is_hypothesis=True,
+            research_gaps_json=list(dict.fromkeys(research_gaps)),
+            validation_experiment=synthesized["validation_experiment"],
+            success_metric=synthesized["success_metric"][:255],
+            pain_intensity_score=scores["pain"],
+            repeat_influence_score=scores["retention"],
+            evidence_strength_score=scores["evidence"],
+            frequency_score=scores["frequency"],
+            feasibility_score=scores["feasibility"],
             overall_score=overall,
             status="proposed",
             data_mode=data_mode,
@@ -245,4 +333,4 @@ def generate_opportunities(db: Session, is_synthetic: bool = False) -> List[Oppo
         created.append(opp)
 
     db.commit()
-    return sorted(created, key=lambda o: o.overall_score, reverse=True)
+    return sorted(created, key=lambda opportunity: opportunity.overall_score, reverse=True)
