@@ -162,6 +162,15 @@ def test_discovery_themes_bias_opportunities_and_export(client):
             1,
         )
         assert abs(s["overall"] - expected) <= 0.15
+        # Phase 2: opportunity cards must be traceable to discovered theme evidence.
+        assert o["supporting_feedback_ids"]
+        assert o["is_hypothesis"] is True
+        # Public feedback cannot establish delivery feasibility; keep it neutral.
+        assert s["feasibility"] == 50.0
+        assert "Derived from theme" in o["supporting_evidence_summary"]
+
+    # The output is now generated from discovered themes, not a fixed blueprint list.
+    assert all(not title.startswith("One-Tap") for title in [o["title"] for o in opps])
 
     ans = client.post("/api/assistant/ask", json={"question": "Why do customers switch to local alternatives?", "mode": "real"}).json()
     assert len(ans["citations"]) >= 1
