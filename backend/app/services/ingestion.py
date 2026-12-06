@@ -17,7 +17,12 @@ from youtube_transcript_api import YouTubeTranscriptApi
 
 from ..config import settings
 from ..models import CompanyContextDoc, DataSource, FeedbackRecord, IngestionLog
-from .cleaner import clean_text, compute_dedup_hash, detect_near_duplicates, extract_explicit_city
+from .cleaner import (
+    clean_text,
+    compute_dedup_hash,
+    extract_explicit_city,
+    find_batch_near_duplicates,
+)
 from .sources_registry import SOURCES_REGISTRY
 
 
@@ -114,17 +119,30 @@ def _store_records(
     dup_count = 0
     new_ids: List[int] = []
 
+    # Pre-filter valid candidates so we can run vectorized near-duplicate detection in one fast pass
+    valid_items: List[Dict[str, Any]] = []
     for item in raw_items:
         orig = (item.get("text") or item.get("original_text") or "").strip()
         if not orig or len(orig) < 12:
             continue
-        cleaned = clean_text(orig)
         ext_id = item.get("external_id")
-        if ext_id and ext_id in existing_ext:
-            # Already incrementally ingested
+        if ext_id and str(ext_id) in existing_ext:
             continue
+        cleaned = clean_text(orig)
+        valid_items.append({**item, "_orig": orig, "_cleaned": cleaned, "_hash": compute_dedup_hash(cleaned)})
 
-        d_hash = compute_dedup_hash(cleaned)
+    near_matches = find_batch_near_duplicates(
+        [it["_cleaned"] for it in valid_items],
+        existing_corpus,
+        threshold=0.88,
+    )
+    inserted_records_by_idx: Dict[int, int] = {}
+
+    for idx, item in enumerate(valid_items):
+        orig = item["_orig"]
+        cleaned = item["_cleaned"]
+        ext_id = item.get("external_id")
+        d_hash = item["_hash"]
         is_dup = False
         dup_of = None
 
@@ -132,12 +150,15 @@ def _store_records(
             is_dup = True
             dup_of = existing_hashes[d_hash]
             dup_count += 1
-        else:
-            near_id = detect_near_duplicates(cleaned, existing_corpus, threshold=0.88)
-            if near_id is not None:
-                is_dup = True
-                dup_of = near_id
-                dup_count += 1
+        elif near_matches[idx] is not None:
+            is_dup = True
+            match_val = near_matches[idx]
+            if match_val is not None and match_val < 0:
+                earlier_idx = (-match_val) - 1
+                dup_of = inserted_records_by_idx.get(earlier_idx)
+            else:
+                dup_of = match_val
+            dup_count += 1
 
         city = item.get("city") or extract_explicit_city(cleaned)
         rating_val = item.get("rating")
@@ -170,11 +191,11 @@ def _store_records(
         db.add(record)
         db.flush()
         new_ids.append(record.id)
+        inserted_records_by_idx[idx] = record.id
         if ext_id:
             existing_ext.add(str(ext_id))
         if not is_dup:
             existing_hashes[d_hash] = record.id
-            existing_corpus.append((record.id, cleaned))
             new_count += 1
 
     db.commit()
@@ -201,7 +222,7 @@ def _refresh_source_counts(db: Session, source: DataSource) -> None:
     db.commit()
 
 
-def _fetch_google_play(url: str = "", max_count: int = 80) -> List[Dict[str, Any]]:
+def _fetch_google_play(url: str = "", max_count: int = 5000) -> List[Dict[str, Any]]:
     app_id = "com.urbanclap.urbanclap"
     if url:
         qs = parse_qs(urlparse(url).query)
@@ -232,52 +253,116 @@ def _fetch_google_play(url: str = "", max_count: int = 80) -> List[Dict[str, Any
     return items
 
 
-def _fetch_apple_app_store(url: str = "") -> List[Dict[str, Any]]:
+def _fetch_apple_app_store(url: str = "", max_count: int = 5000) -> List[Dict[str, Any]]:
     app_id = "1032480595"
     if url:
         m = re.search(r"id(\d+)", url)
         if m:
             app_id = m.group(1)
-    rss_url = f"https://itunes.apple.com/in/rss/customerreviews/id={app_id}/sortBy=mostRecent/json"
+
+    items: List[Dict[str, Any]] = []
+    seen_ids = set()
+    # Apple's public iTunes RSS exposes up to 10 pages (500 reviews) per country+sortBy feed.
+    # Iterating across mostRecent + mostHelpful and Urban Company storefronts maximizes coverage up to 5,000.
+    countries = ["in", "ae", "sg", "sa", "gb", "us", "au", "ca", "de", "fr", "nl", "id", "my", "th", "ph"]
+    empty_countries = set()
     with httpx.Client(timeout=20.0, headers={"User-Agent": settings.USER_AGENT}, follow_redirects=True) as client:
-        resp = client.get(rss_url)
-        resp.raise_for_status()
-        data = resp.json()
-    entries = data.get("feed", {}).get("entry", [])
-    if isinstance(entries, dict):
-        entries = [entries]
-    items = []
-    for entry in entries:
-        if "im:rating" not in entry:
-            continue
-        items.append(
-            {
-                "external_id": f"appstore_{app_id}_{entry.get('id', {}).get('label')}",
-                "platform": "Apple App Store",
-                "source_url": url or f"https://apps.apple.com/in/app/id{app_id}",
-                "author": entry.get("author", {}).get("name", {}).get("label", "App Store User"),
-                "title": entry.get("title", {}).get("label", ""),
-                "text": entry.get("content", {}).get("label", ""),
-                "rating": entry.get("im:rating", {}).get("label"),
-                "published_at": entry.get("updated", {}).get("label"),
-                "metadata": {"version": entry.get("im:version", {}).get("label")},
-            }
-        )
+        for country in countries:
+            if len(items) >= max_count or country in empty_countries:
+                continue
+            for sort_by in ("mostRecent", "mostHelpful"):
+                if len(items) >= max_count or country in empty_countries:
+                    break
+                for page in range(1, 11):
+                    if len(items) >= max_count:
+                        break
+                    rss_url = f"https://itunes.apple.com/{country}/rss/customerreviews/page={page}/id={app_id}/sortBy={sort_by}/json"
+                    try:
+                        resp = client.get(rss_url)
+                        if resp.status_code != 200:
+                            if page == 1:
+                                empty_countries.add(country)
+                            break
+                        data = resp.json()
+                    except Exception:
+                        break
+                    entries = data.get("feed", {}).get("entry", [])
+                    if isinstance(entries, dict):
+                        entries = [entries]
+                    if not entries:
+                        if page == 1:
+                            empty_countries.add(country)
+                        break
+                    added_on_page = 0
+                    for entry in entries:
+                        if "im:rating" not in entry:
+                            continue
+                        rid = str(entry.get("id", {}).get("label") or "")
+                        if not rid or rid in seen_ids:
+                            continue
+                        seen_ids.add(rid)
+                        added_on_page += 1
+                        items.append(
+                            {
+                                "external_id": f"appstore_{app_id}_{rid}",
+                                "platform": "Apple App Store",
+                                "source_url": url or f"https://apps.apple.com/in/app/id{app_id}",
+                                "author": entry.get("author", {}).get("name", {}).get("label", "App Store User"),
+                                "title": entry.get("title", {}).get("label", ""),
+                                "text": entry.get("content", {}).get("label", ""),
+                                "rating": entry.get("im:rating", {}).get("label"),
+                                "published_at": entry.get("updated", {}).get("label"),
+                                "metadata": {
+                                    "version": entry.get("im:version", {}).get("label"),
+                                    "storefront": country,
+                                    "sort": sort_by,
+                                },
+                            }
+                        )
+                        if len(items) >= max_count:
+                            break
+                    if added_on_page == 0:
+                        break
+
+    if not items:
+        raise ValueError(f"No App Store reviews returned for app id {app_id}")
     return items
 
 
 def _fetch_reddit(url: str) -> List[Dict[str, Any]]:
-    clean_u = url.split("?")[0].rstrip("/")
-    json_url = f"{clean_u}.json?limit=35"
-    headers = {"User-Agent": "UrbanCompanyDiscoveryResearch/1.0 (Academic/PM Product Research)"}
-    with httpx.Client(timeout=20.0, headers=headers, follow_redirects=True) as client:
-        resp = client.get(json_url)
-        if resp.status_code in (400, 401, 403, 429):
-            raise PermissionError(f"HTTP {resp.status_code} restricted by Reddit; manual import available.")
-        resp.raise_for_status()
-        if "json" not in resp.headers.get("content-type", "").lower():
-            raise PermissionError("Reddit returned an anti-bot HTML challenge instead of JSON; manual import available.")
-        payload = resp.json()
+    parsed = urlparse(url.split("?")[0].rstrip("/"))
+    path = parsed.path or "/"
+    ua = "UrbanCompanyDiscoveryResearch/1.0 (by /u/uc_research)"
+
+    # Use official Reddit OAuth API when REDDIT_CLIENT_ID & REDDIT_CLIENT_SECRET are configured
+    if settings.REDDIT_CLIENT_ID and settings.REDDIT_CLIENT_SECRET:
+        with httpx.Client(timeout=20.0, headers={"User-Agent": ua}) as client:
+            token_resp = client.post(
+                "https://www.reddit.com/api/v1/access_token",
+                auth=(settings.REDDIT_CLIENT_ID.strip(), settings.REDDIT_CLIENT_SECRET.strip()),
+                data={"grant_type": "client_credentials"},
+            )
+            token_resp.raise_for_status()
+            access_token = token_resp.json().get("access_token")
+            oauth_url = f"https://oauth.reddit.com{path}.json?limit=100"
+            resp = client.get(oauth_url, headers={"Authorization": f"bearer {access_token}", "User-Agent": ua})
+            resp.raise_for_status()
+            payload = resp.json()
+    else:
+        clean_u = url.split("?")[0].rstrip("/")
+        json_url = f"{clean_u}.json?limit=100"
+        with httpx.Client(timeout=20.0, headers={"User-Agent": ua}, follow_redirects=True) as client:
+            resp = client.get(json_url)
+            if resp.status_code in (400, 401, 403, 429):
+                raise PermissionError(
+                    f"HTTP {resp.status_code} restricted by Reddit (set REDDIT_CLIENT_ID & REDDIT_CLIENT_SECRET for official Reddit OAuth API, or import CSV)."
+                )
+            resp.raise_for_status()
+            if "json" not in resp.headers.get("content-type", "").lower():
+                raise PermissionError(
+                    "Reddit returned an anti-bot HTML challenge instead of JSON (configure Reddit OAuth credentials or import CSV)."
+                )
+            payload = resp.json()
 
     items: List[Dict[str, Any]] = []
 

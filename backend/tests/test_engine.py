@@ -169,3 +169,25 @@ def test_discovery_themes_bias_opportunities_and_export(client):
     exp_csv = client.get("/api/export?mode=real&format=csv")
     assert exp_csv.status_code == 200
     assert "gas refill" in exp_csv.text.lower()
+
+
+def test_app_store_pagination_and_batch_dedup():
+    import inspect
+    from app.services.ingestion import _fetch_google_play, _fetch_apple_app_store
+    from app.services.cleaner import find_batch_near_duplicates
+
+    assert inspect.signature(_fetch_google_play).parameters["max_count"].default == 5000
+    assert inspect.signature(_fetch_apple_app_store).parameters["max_count"].default == 5000
+
+    # Verify intra-batch and against-existing vectorized near-duplicate detection
+    matches = find_batch_near_duplicates(
+        [
+            "Booked AC service and technician overcharged Rs 2000 extra for gas refill.",
+            "Booked AC service and technician overcharged Rs 2000 extra for gas refill.",
+            "Salon service at home was punctual, hygienic, and very polite beautician.",
+        ],
+        existing_records=[],
+    )
+    assert matches[0] is None
+    assert matches[1] == -1  # intra-batch duplicate pointing to index 0
+    assert matches[2] is None

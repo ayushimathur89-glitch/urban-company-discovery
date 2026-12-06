@@ -57,7 +57,7 @@ def _scheduled_incremental_refresh():
         for src in sources:
             if src.ingestion_method != "manual":
                 sync_source(db, src)
-        analyze_records(db, is_synthetic=False, limit=150)
+        analyze_records(db, is_synthetic=False, limit=12000)
         discover_and_cluster_themes(db, is_synthetic=False)
         generate_opportunities(db, is_synthetic=False)
     finally:
@@ -322,7 +322,7 @@ def sync_single_source(source_id: int, db: Session = Depends(get_db)):
     res = sync_source(db, source)
     ai_res = {"processed": 0}
     if res.get("new", 0) > 0:
-        ai_res = analyze_records(db, is_synthetic=False, limit=150)
+        ai_res = analyze_records(db, is_synthetic=False, limit=12000)
         discover_and_cluster_themes(db, is_synthetic=False)
         generate_opportunities(db, is_synthetic=False)
     return {"source_slug": source.slug, "sync_result": res, "ai_analysis": ai_res}
@@ -340,7 +340,7 @@ def sync_all_sources(db: Session = Depends(get_db)):
         total_new += r.get("new", 0)
         results.append({"slug": src.slug, "name": src.name, **r})
 
-    ai_res = analyze_records(db, is_synthetic=False, limit=300)
+    ai_res = analyze_records(db, is_synthetic=False, limit=12000)
     discover_and_cluster_themes(db, is_synthetic=False)
     generate_opportunities(db, is_synthetic=False)
     return {"sources_processed": len(results), "total_new_unique": total_new, "results": results, "ai_analysis": ai_res}
@@ -406,7 +406,7 @@ def sync_sources_stream(
                 yield f"data: {json.dumps(done_payload)}\n\n"
 
             yield f"data: {json.dumps({'event': 'analyzing', 'message': 'Running AI classification, clustering, and opportunity discovery on scraped records...'})}\n\n"
-            ai_res = analyze_records(db, is_synthetic=False, limit=400)
+            ai_res = analyze_records(db, is_synthetic=False, limit=12000)
             themes = discover_and_cluster_themes(db, is_synthetic=False)
             opps = generate_opportunities(db, is_synthetic=False)
             complete_payload = {
@@ -561,7 +561,7 @@ def import_manual_record(payload: ManualRecordPayload, db: Session = Depends(get
 @app.post("/api/pipeline/run")
 def run_pipeline(payload: PipelineRunPayload, db: Session = Depends(get_db)):
     is_syn = _is_synthetic_mode(payload.mode)
-    ai_res = analyze_records(db, is_synthetic=is_syn, limit=400, reanalyze=payload.reanalyze)
+    ai_res = analyze_records(db, is_synthetic=is_syn, limit=12000, reanalyze=payload.reanalyze)
     themes = discover_and_cluster_themes(db, is_synthetic=is_syn)
     opps = generate_opportunities(db, is_synthetic=is_syn)
     return {
@@ -585,7 +585,7 @@ def list_feedback(
     journey_stage: str = Query(""),
     repurchase: str = Query(""),
     include_duplicates: bool = Query(False),
-    limit: int = Query(100, le=500),
+    limit: int = Query(150, le=10000),
     db: Session = Depends(get_db),
 ):
     is_syn = _is_synthetic_mode(mode)
