@@ -33,6 +33,13 @@ export const api = {
   sources: () => request<any>('/sources'),
   syncSource: (id: number) => request<any>(`/sources/${id}/sync`, { method: 'POST' }),
   syncAllSources: () => request<any>('/sources/sync-all', { method: 'POST' }),
+  startSync: (group?: string, sourceId?: number) => {
+    const qs = new URLSearchParams();
+    if (sourceId !== undefined) qs.set('source_id', String(sourceId));
+    else if (group && group !== 'All') qs.set('source_group', group);
+    return request<any>(`/sources/sync-start?${qs.toString()}`, { method: 'POST' });
+  },
+  syncStatus: () => request<any>('/sources/sync-status'),
   scrapeCustomUrl: (url: string, platform_label?: string, source_name?: string) =>
     request<any>('/sources/scrape-url', {
       method: 'POST',

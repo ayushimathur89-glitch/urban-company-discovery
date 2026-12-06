@@ -8,7 +8,7 @@ import numpy as np
 from sklearn.cluster import KMeans
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from ..models import FeedbackAnalysis, FeedbackRecord, FeedbackThemeLink, ThemeCluster
 
@@ -126,6 +126,7 @@ def discover_and_cluster_themes(db: Session, is_synthetic: bool = False) -> List
     rows = (
         db.query(FeedbackRecord, FeedbackAnalysis)
         .join(FeedbackAnalysis, FeedbackAnalysis.feedback_id == FeedbackRecord.id)
+        .options(defer(FeedbackAnalysis.embedding_json))
         .filter(
             FeedbackRecord.is_synthetic == is_synthetic,
             FeedbackRecord.is_duplicate == False,  # noqa: E712 Deduplicate before calculating counts!
@@ -145,7 +146,7 @@ def discover_and_cluster_themes(db: Session, is_synthetic: bool = False) -> List
     seed_texts = [f"{t['name']}. {t['description']} {' '.join(t['keywords'])}" for t in SEED_THEMES]
     rec_texts = [f"{r.title} {r.cleaned_text} {a.pain_point} {a.primary_issue_or_motivation}" for r, a in rows]
 
-    vec = TfidfVectorizer(ngram_range=(1, 2), stop_words="english")
+    vec = TfidfVectorizer(ngram_range=(1, 2), stop_words="english", max_features=3000)
     tfidf = vec.fit_transform(seed_texts + rec_texts)
     seed_mat = tfidf[: len(SEED_THEMES)]
     rec_mat = tfidf[len(SEED_THEMES) :]
@@ -164,22 +165,21 @@ def discover_and_cluster_themes(db: Session, is_synthetic: bool = False) -> List
         if not matched_any:
             unassigned.append((rec, analysis))
 
-    # 2. Discover emerging themes from remaining / cross-cutting feedback using KMeans on embeddings
+    # 2. Discover emerging themes from remaining / cross-cutting feedback using KMeans on TF-IDF / embeddings
     emerging_clusters: List[Dict[str, Any]] = []
     if len(unassigned) >= 3:
-        n_clusters = min(3, max(1, len(unassigned) // 3))
-        embs = []
-        for rec, analysis in unassigned:
-            emb = analysis.embedding_json or []
-            embs.append(emb if len(emb) > 0 else [0.0] * 256)
-        # Ensure uniform vector dim
-        dim = len(embs[0])
-        mat = np.array([e if len(e) == dim else [0.0] * dim for e in embs])
-        if np.any(mat):
-            km = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+        sample_unassigned = unassigned[:1500]
+        n_clusters = min(3, max(1, len(sample_unassigned) // 3))
+        try:
+            u_vec = TfidfVectorizer(ngram_range=(1, 2), stop_words="english", max_features=128)
+            mat = u_vec.fit_transform([r.cleaned_text for r, _ in sample_unassigned]).toarray()
+        except Exception:
+            mat = np.zeros((0, 1))
+        if mat.shape[0] >= n_clusters and np.any(mat):
+            km = KMeans(n_clusters=n_clusters, random_state=42, n_init=5)
             labels = km.fit_predict(mat)
             for c_id in range(n_clusters):
-                members = [unassigned[i] for i, lbl in enumerate(labels) if lbl == c_id]
+                members = [sample_unassigned[i] for i, lbl in enumerate(labels) if lbl == c_id]
                 if not members:
                     continue
                 # Extract top distinguishing phrases via TF-IDF

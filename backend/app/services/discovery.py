@@ -2,7 +2,7 @@
 
 from collections import Counter, defaultdict
 from typing import Any, Dict, List
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from ..models import FeedbackAnalysis, FeedbackRecord
 from .ai_pipeline import JOURNEY_STAGES
@@ -27,6 +27,7 @@ def generate_deep_discovery_report(db: Session, is_synthetic: bool = False) -> D
     rows = (
         db.query(FeedbackRecord, FeedbackAnalysis)
         .join(FeedbackAnalysis, FeedbackAnalysis.feedback_id == FeedbackRecord.id)
+        .options(defer(FeedbackAnalysis.embedding_json))
         .filter(
             FeedbackRecord.is_synthetic == is_synthetic,
             FeedbackRecord.is_duplicate == False,  # noqa: E712

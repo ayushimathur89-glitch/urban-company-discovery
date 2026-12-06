@@ -113,7 +113,58 @@ export const SourcesTab: React.FC<{
     loadContextualReviews(selectedGroup, selectedSourceId, customContext || contextQuery);
   }, [selectedGroup, selectedSourceId, contextQuery, customContext]);
 
-  const startRealtimeScrape = (opts?: { group?: string; sourceId?: number }) => {
+  const pollTimerRef = useRef<number | null>(null);
+
+  const stopPolling = () => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => stopPolling();
+  }, []);
+
+  const pollSyncStatus = () => {
+    stopPolling();
+    let lastEventCount = 0;
+    pollTimerRef.current = window.setInterval(async () => {
+      try {
+        const st = await api.syncStatus();
+        setCurrentlyVisiting(st.currently_visiting || null);
+        if (st.total > 0) {
+          setStreamProgress({ index: st.index || 0, total: st.total });
+        }
+        if (Array.isArray(st.events)) {
+          setStreamEvents(st.events);
+          if (st.events.length > lastEventCount) {
+            lastEventCount = st.events.length;
+            loadContextualReviews();
+          }
+        }
+        if (st.status === 'complete') {
+          stopPolling();
+          setIsStreaming(false);
+          setCurrentlyVisiting(null);
+          setMessage(
+            `Real-time scrape complete: visited ${st.total} source links, ingested ${st.total_new_unique} new unique records, AI analyzed ${st.ai_processed} records.`
+          );
+          await onRefresh();
+          await loadContextualReviews();
+        } else if (st.status === 'error') {
+          stopPolling();
+          setIsStreaming(false);
+          setCurrentlyVisiting(null);
+          setError(st.error || 'Background sync encountered an error.');
+        }
+      } catch {
+        // Keep polling across transient network blips
+      }
+    }, 2000);
+  };
+
+  const startRealtimeScrape = async (opts?: { group?: string; sourceId?: number }) => {
     if (isStreaming) return;
     setIsStreaming(true);
     setError(null);
@@ -121,61 +172,36 @@ export const SourcesTab: React.FC<{
     setStreamEvents([]);
     setStreamProgress(null);
 
-    const qs = new URLSearchParams();
-    if (opts?.sourceId !== undefined) qs.set('source_id', String(opts.sourceId));
-    else if (opts?.group && opts.group !== 'All') qs.set('source_group', opts.group);
-
-    const es = new EventSource(`/api/sources/sync-stream?${qs.toString()}`);
-    es.onmessage = async (ev) => {
-      try {
-        const data = JSON.parse(ev.data);
-        if (data.event === 'visiting') {
-          setCurrentlyVisiting(`${data.name} (${data.url})`);
-          setStreamProgress({ index: data.index, total: data.total });
-        } else if (data.event === 'source_done') {
-          setStreamEvents((prev) => [data, ...prev].slice(0, 30));
-          setStreamProgress({ index: data.index, total: data.total });
-          if (data.new > 0) {
-            loadContextualReviews();
-          }
-        } else if (data.event === 'analyzing') {
-          setCurrentlyVisiting(data.message);
-        } else if (data.event === 'error') {
-          es.close();
-          setIsStreaming(false);
-          setCurrentlyVisiting(null);
-          setError(data.message || 'Streaming sync encountered an error.');
-        } else if (data.event === 'complete') {
-          es.close();
-          setIsStreaming(false);
-          setCurrentlyVisiting(null);
-          setMessage(
-            `Real-time scrape complete: visited ${data.sources_processed} source links, ingested ${data.total_new_unique} new unique records, AI analyzed ${data.ai_processed} records.`
-          );
-          await onRefresh();
-          await loadContextualReviews();
-        }
-      } catch {
-        // ignore parse errors
-      }
-    };
-    es.onerror = () => {
-      es.close();
+    try {
+      const st = await api.startSync(opts?.group, opts?.sourceId);
+      setCurrentlyVisiting(st.currently_visiting || 'Starting live scrape...');
+      if (st.total > 0) setStreamProgress({ index: st.index || 0, total: st.total });
+      pollSyncStatus();
+    } catch (e: any) {
       setIsStreaming(false);
-      setCurrentlyVisiting(null);
-      setError('Live scraping stream disconnected. Ensure backend uvicorn is running on port 8000 and retry.');
-    };
+      setError(e.message || 'Failed to start background scraping.');
+    }
   };
 
-  // Automatically kick off real-time scraping on first visit when no real records exist yet
+  // Reconnect to any in-progress sync or auto-start on initial empty DB
   useEffect(() => {
-    if (!autoTriggeredRef.current && sources.length > 0 && realRecordsCount === 0) {
-      const hasAttempted = sources.some((s) => s.last_attempted_at !== null);
-      if (!hasAttempted) {
+    if (sources.length === 0) return;
+    api.syncStatus().then((st) => {
+      if (st.status === 'running' || st.status === 'analyzing') {
         autoTriggeredRef.current = true;
-        startRealtimeScrape();
+        setIsStreaming(true);
+        setCurrentlyVisiting(st.currently_visiting || 'Resuming live scrape...');
+        if (st.total > 0) setStreamProgress({ index: st.index || 0, total: st.total });
+        if (Array.isArray(st.events)) setStreamEvents(st.events);
+        pollSyncStatus();
+      } else if (!autoTriggeredRef.current && realRecordsCount === 0) {
+        const hasAttempted = sources.some((s) => s.last_attempted_at !== null);
+        if (!hasAttempted) {
+          autoTriggeredRef.current = true;
+          startRealtimeScrape();
+        }
       }
-    }
+    }).catch(() => {});
   }, [sources, realRecordsCount]);
 
   const handleScrapeManualUrl = async (e: React.FormEvent) => {
@@ -211,21 +237,8 @@ export const SourcesTab: React.FC<{
   };
 
   const handleSyncSingle = async (id: number) => {
-    setSyncingId(id);
-    setError(null);
-    try {
-      const res = await api.syncSource(id);
-      setMessage(
-        `Scraped ${res.source_slug}: status=${res.sync_result.status} (fetched=${res.sync_result.fetched}, new unique=${res.sync_result.new}).`
-      );
-      setSelectedSourceId(id);
-      await onRefresh();
-      await loadContextualReviews(selectedGroup, id, customContext || contextQuery);
-    } catch (e: any) {
-      setError(e.message);
-    } finally {
-      setSyncingId(null);
-    }
+    setSelectedSourceId(id);
+    await startRealtimeScrape({ sourceId: id });
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {

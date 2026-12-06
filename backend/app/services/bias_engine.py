@@ -2,7 +2,7 @@
 
 from collections import Counter
 from typing import Any, Dict, List
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from ..models import DataSource, FeedbackAnalysis, FeedbackRecord, ThemeCluster
 
@@ -13,6 +13,7 @@ def compute_bias_and_evidence_report(db: Session, is_synthetic: bool = False) ->
     rows = (
         db.query(FeedbackRecord, FeedbackAnalysis)
         .join(FeedbackAnalysis, FeedbackAnalysis.feedback_id == FeedbackRecord.id)
+        .options(defer(FeedbackAnalysis.embedding_json))
         .filter(
             FeedbackRecord.is_synthetic == is_synthetic,
             FeedbackRecord.is_duplicate == False,  # noqa: E712

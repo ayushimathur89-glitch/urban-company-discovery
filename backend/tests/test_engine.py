@@ -191,3 +191,14 @@ def test_app_store_pagination_and_batch_dedup():
     assert matches[0] is None
     assert matches[1] == -1  # intra-batch duplicate pointing to index 0
     assert matches[2] is None
+
+
+def test_nonblocking_sync_start_and_status_endpoints(client):
+    st = client.get("/api/sources/sync-status")
+    assert st.status_code == 200
+    assert st.json()["status"] in ("idle", "running", "analyzing", "complete", "error")
+
+    # Start background sync on manual-uploads (0 external sources) to verify fast non-blocking response
+    start = client.post("/api/sources/sync-start?source_group=Manual+%26+Primary+Research")
+    assert start.status_code == 200
+    assert start.json()["status"] in ("running", "analyzing", "complete")

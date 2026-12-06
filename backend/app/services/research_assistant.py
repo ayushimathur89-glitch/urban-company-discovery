@@ -6,7 +6,7 @@ import numpy as np
 from openai import OpenAI
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from ..config import settings
 from ..models import CompanyContextDoc, FeedbackAnalysis, FeedbackRecord, Opportunity, ThemeCluster
@@ -21,6 +21,7 @@ def _retrieve_relevant_feedback(
     rows = (
         db.query(FeedbackRecord, FeedbackAnalysis)
         .join(FeedbackAnalysis, FeedbackAnalysis.feedback_id == FeedbackRecord.id)
+        .options(defer(FeedbackAnalysis.embedding_json))
         .filter(
             FeedbackRecord.is_synthetic == is_synthetic,
             FeedbackRecord.is_duplicate == False,  # noqa: E712
@@ -35,7 +36,7 @@ def _retrieve_relevant_feedback(
         f"{a.pain_point} {a.customer_expectation} {a.competitor_or_alternative} {r.cleaned_text}"
         for r, a in rows
     ]
-    vec = TfidfVectorizer(ngram_range=(1, 2), stop_words="english")
+    vec = TfidfVectorizer(ngram_range=(1, 2), stop_words="english", max_features=3000)
     mat = vec.fit_transform([question] + corpus)
     sims = cosine_similarity(mat[0:1], mat[1:]).flatten()
     ranked_idx = np.argsort(-sims)[:top_k]
@@ -159,6 +160,7 @@ def answer_research_question(
     all_rows = (
         db.query(FeedbackRecord, FeedbackAnalysis)
         .join(FeedbackAnalysis, FeedbackAnalysis.feedback_id == FeedbackRecord.id)
+        .options(defer(FeedbackAnalysis.embedding_json))
         .filter(FeedbackRecord.is_synthetic == is_synthetic, FeedbackRecord.is_duplicate == False)  # noqa: E712
         .all()
     )

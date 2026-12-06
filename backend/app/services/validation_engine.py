@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from typing import Any, Dict, List, Optional
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from ..models import (
     FeedbackAnalysis,
@@ -25,6 +25,7 @@ def compute_qa_metrics(db: Session, is_synthetic: bool = False) -> Dict[str, Any
     analyzed_rows = (
         db.query(FeedbackRecord, FeedbackAnalysis)
         .join(FeedbackAnalysis, FeedbackAnalysis.feedback_id == FeedbackRecord.id)
+        .options(defer(FeedbackAnalysis.embedding_json))
         .filter(FeedbackRecord.is_synthetic == is_synthetic)
         .all()
     )

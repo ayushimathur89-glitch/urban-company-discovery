@@ -1,5 +1,6 @@
 """Multi-source data ingestion engine for Urban Company customer feedback and company context."""
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 import io
 import json
@@ -136,7 +137,8 @@ def _store_records(
         existing_corpus,
         threshold=0.88,
     )
-    inserted_records_by_idx: Dict[int, int] = {}
+    inserted_records: List[FeedbackRecord] = []
+    batch_hash_pending: Dict[str, FeedbackRecord] = {}
 
     for idx, item in enumerate(valid_items):
         orig = item["_orig"]
@@ -150,12 +152,17 @@ def _store_records(
             is_dup = True
             dup_of = existing_hashes[d_hash]
             dup_count += 1
+        elif d_hash in batch_hash_pending:
+            is_dup = True
+            dup_of = batch_hash_pending[d_hash].id
+            dup_count += 1
         elif near_matches[idx] is not None:
             is_dup = True
             match_val = near_matches[idx]
             if match_val is not None and match_val < 0:
                 earlier_idx = (-match_val) - 1
-                dup_of = inserted_records_by_idx.get(earlier_idx)
+                if earlier_idx < len(inserted_records):
+                    dup_of = inserted_records[earlier_idx].id
             else:
                 dup_of = match_val
             dup_count += 1
@@ -189,15 +196,21 @@ def _store_records(
             metadata_json=item.get("metadata") or {},
         )
         db.add(record)
-        db.flush()
-        new_ids.append(record.id)
-        inserted_records_by_idx[idx] = record.id
+        inserted_records.append(record)
         if ext_id:
             existing_ext.add(str(ext_id))
         if not is_dup:
-            existing_hashes[d_hash] = record.id
+            batch_hash_pending[d_hash] = record
             new_count += 1
+        if (idx + 1) % 250 == 0:
+            db.flush()
+            for bh, rec_obj in batch_hash_pending.items():
+                if rec_obj.id is not None:
+                    existing_hashes[bh] = rec_obj.id
+            batch_hash_pending.clear()
 
+    db.flush()
+    new_ids = [r.id for r in inserted_records]
     db.commit()
     return new_count, dup_count, new_ids
 
@@ -262,38 +275,43 @@ def _fetch_apple_app_store(url: str = "", max_count: int = 5000) -> List[Dict[st
 
     items: List[Dict[str, Any]] = []
     seen_ids = set()
-    # Apple's public iTunes RSS exposes up to 10 pages (500 reviews) per country+sortBy feed.
-    # Iterating across mostRecent + mostHelpful and Urban Company storefronts maximizes coverage up to 5,000.
-    countries = ["in", "ae", "sg", "sa", "gb", "us", "au", "ca", "de", "fr", "nl", "id", "my", "th", "ph"]
-    empty_countries = set()
-    with httpx.Client(timeout=20.0, headers={"User-Agent": settings.USER_AGENT}, follow_redirects=True) as client:
+    # Fetch pages 1-10 concurrently per storefront/sort to stay well under HTTP proxy timeouts
+    countries = ["in", "ae", "sg", "sa", "gb", "us", "au", "ca"]
+
+    def _fetch_page(client: httpx.Client, country: str, sort_by: str, page: int) -> List[Dict[str, Any]]:
+        rss_url = f"https://itunes.apple.com/{country}/rss/customerreviews/page={page}/id={app_id}/sortBy={sort_by}/json"
+        try:
+            resp = client.get(rss_url)
+            if resp.status_code != 200:
+                return []
+            entries = resp.json().get("feed", {}).get("entry", [])
+            if isinstance(entries, dict):
+                entries = [entries]
+            return entries or []
+        except Exception:
+            return []
+
+    with httpx.Client(timeout=8.0, headers={"User-Agent": settings.USER_AGENT}, follow_redirects=True) as client:
         for country in countries:
-            if len(items) >= max_count or country in empty_countries:
+            if len(items) >= max_count:
+                break
+            # Probe page 1 first so empty storefronts take only 1 fast call
+            p1 = _fetch_page(client, country, "mostRecent", 1)
+            if not p1:
                 continue
+            all_entries_batches = [p1]
             for sort_by in ("mostRecent", "mostHelpful"):
-                if len(items) >= max_count or country in empty_countries:
+                if len(items) >= max_count:
                     break
-                for page in range(1, 11):
-                    if len(items) >= max_count:
-                        break
-                    rss_url = f"https://itunes.apple.com/{country}/rss/customerreviews/page={page}/id={app_id}/sortBy={sort_by}/json"
-                    try:
-                        resp = client.get(rss_url)
-                        if resp.status_code != 200:
-                            if page == 1:
-                                empty_countries.add(country)
-                            break
-                        data = resp.json()
-                    except Exception:
-                        break
-                    entries = data.get("feed", {}).get("entry", [])
-                    if isinstance(entries, dict):
-                        entries = [entries]
-                    if not entries:
-                        if page == 1:
-                            empty_countries.add(country)
-                        break
-                    added_on_page = 0
+                start_p = 2 if sort_by == "mostRecent" else 1
+                with ThreadPoolExecutor(max_workers=5) as pool:
+                    futs = [pool.submit(_fetch_page, client, country, sort_by, p) for p in range(start_p, 11)]
+                    for fut in as_completed(futs):
+                        batch = fut.result()
+                        if batch:
+                            all_entries_batches.append(batch)
+
+                for entries in all_entries_batches:
                     for entry in entries:
                         if "im:rating" not in entry:
                             continue
@@ -301,7 +319,6 @@ def _fetch_apple_app_store(url: str = "", max_count: int = 5000) -> List[Dict[st
                         if not rid or rid in seen_ids:
                             continue
                         seen_ids.add(rid)
-                        added_on_page += 1
                         items.append(
                             {
                                 "external_id": f"appstore_{app_id}_{rid}",
@@ -321,8 +338,7 @@ def _fetch_apple_app_store(url: str = "", max_count: int = 5000) -> List[Dict[st
                         )
                         if len(items) >= max_count:
                             break
-                    if added_on_page == 0:
-                        break
+                all_entries_batches = []
 
     if not items:
         raise ValueError(f"No App Store reviews returned for app id {app_id}")

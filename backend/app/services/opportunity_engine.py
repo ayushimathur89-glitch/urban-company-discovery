@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from typing import Any, Dict, List
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from ..models import FeedbackAnalysis, FeedbackRecord, Opportunity, ThemeCluster
 
@@ -148,6 +148,7 @@ def generate_opportunities(db: Session, is_synthetic: bool = False) -> List[Oppo
     rows = (
         db.query(FeedbackRecord, FeedbackAnalysis)
         .join(FeedbackAnalysis, FeedbackAnalysis.feedback_id == FeedbackRecord.id)
+        .options(defer(FeedbackAnalysis.embedding_json))
         .filter(
             FeedbackRecord.is_synthetic == is_synthetic,
             FeedbackRecord.is_duplicate == False,  # noqa: E712

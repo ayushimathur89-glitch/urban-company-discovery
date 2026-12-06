@@ -5,6 +5,7 @@ import csv
 import io
 import json
 from pathlib import Path
+import threading
 from typing import Any, Dict, List, Optional
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -13,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from .config import settings
 from .database import SessionLocal, get_db, init_db
@@ -181,6 +182,7 @@ def get_overview(mode: str = Query("real"), db: Session = Depends(get_db)):
     rows = (
         db.query(FeedbackRecord, FeedbackAnalysis)
         .outerjoin(FeedbackAnalysis, FeedbackAnalysis.feedback_id == FeedbackRecord.id)
+        .options(defer(FeedbackAnalysis.embedding_json))
         .filter(FeedbackRecord.is_synthetic == is_syn, FeedbackRecord.is_duplicate == False)  # noqa: E712
         .all()
     )
@@ -312,6 +314,121 @@ def list_sources(db: Session = Depends(get_db)):
             for l in logs
         ],
     }
+
+
+_sync_lock = threading.Lock()
+_sync_state: Dict[str, Any] = {
+    "status": "idle",  # idle | running | analyzing | complete | error
+    "index": 0,
+    "total": 0,
+    "currently_visiting": None,
+    "total_new_unique": 0,
+    "ai_processed": 0,
+    "themes_count": 0,
+    "opportunities_count": 0,
+    "events": [],
+    "error": None,
+}
+
+
+def _run_background_sync(source_group: str = "", source_id: Optional[int] = None) -> None:
+    db = SessionLocal()
+    try:
+        q = db.query(DataSource).filter(DataSource.is_enabled == True)  # noqa: E712
+        if source_id is not None:
+            q = q.filter(DataSource.id == source_id)
+        elif source_group:
+            q = q.filter(DataSource.source_group == source_group)
+        snapshots = [
+            {"id": s.id, "slug": s.slug, "name": s.name, "source_group": s.source_group, "url": s.url}
+            for s in q.order_by(DataSource.id.asc()).all()
+            if s.ingestion_method != "manual"
+        ]
+        with _sync_lock:
+            _sync_state.update(
+                {
+                    "status": "running",
+                    "index": 0,
+                    "total": len(snapshots),
+                    "currently_visiting": None,
+                    "total_new_unique": 0,
+                    "ai_processed": 0,
+                    "events": [],
+                    "error": None,
+                }
+            )
+
+        total_new = 0
+        for idx, s_info in enumerate(snapshots, start=1):
+            with _sync_lock:
+                _sync_state["index"] = idx
+                _sync_state["currently_visiting"] = f"{s_info['name']} ({s_info['url']})"
+
+            src_obj = db.query(DataSource).filter(DataSource.id == s_info["id"]).first()
+            if not src_obj:
+                continue
+            res = sync_source(db, src_obj)
+            total_new += res.get("new", 0)
+            ev = {
+                "source_id": s_info["id"],
+                "slug": s_info["slug"],
+                "name": s_info["name"],
+                "source_group": s_info["source_group"],
+                "url": s_info["url"],
+                **res,
+            }
+            with _sync_lock:
+                _sync_state["total_new_unique"] = total_new
+                _sync_state["events"] = [ev] + _sync_state["events"][:29]
+
+        with _sync_lock:
+            _sync_state["status"] = "analyzing"
+            _sync_state["currently_visiting"] = "Running AI classification, theme clustering, and opportunity discovery..."
+
+        ai_res = analyze_records(db, is_synthetic=False, limit=12000)
+        themes = discover_and_cluster_themes(db, is_synthetic=False)
+        opps = generate_opportunities(db, is_synthetic=False)
+
+        with _sync_lock:
+            _sync_state.update(
+                {
+                    "status": "complete",
+                    "currently_visiting": None,
+                    "ai_processed": ai_res.get("processed", 0),
+                    "themes_count": len(themes),
+                    "opportunities_count": len(opps),
+                }
+            )
+    except Exception as exc:
+        with _sync_lock:
+            _sync_state["status"] = "error"
+            _sync_state["currently_visiting"] = None
+            _sync_state["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        db.close()
+
+
+@app.post("/api/sources/sync-start")
+def start_background_sync(
+    source_group: str = Query(""),
+    source_id: Optional[int] = Query(None),
+):
+    """Non-blocking live scrape trigger (returns immediately; UI polls /api/sources/sync-status)."""
+    with _sync_lock:
+        if _sync_state["status"] in ("running", "analyzing"):
+            return dict(_sync_state)
+        _sync_state["status"] = "running"
+        _sync_state["error"] = None
+        _sync_state["currently_visiting"] = "Initializing live scrape..."
+    t = threading.Thread(target=_run_background_sync, args=(source_group, source_id), daemon=True)
+    t.start()
+    return dict(_sync_state)
+
+
+@app.get("/api/sources/sync-status")
+def get_background_sync_status():
+    with _sync_lock:
+        return dict(_sync_state)
 
 
 @app.post("/api/sources/{source_id}/sync")
@@ -593,6 +710,7 @@ def list_feedback(
         db.query(FeedbackRecord, FeedbackAnalysis, DataSource)
         .outerjoin(FeedbackAnalysis, FeedbackAnalysis.feedback_id == FeedbackRecord.id)
         .outerjoin(DataSource, DataSource.id == FeedbackRecord.source_id)
+        .options(defer(FeedbackAnalysis.embedding_json))
         .filter(FeedbackRecord.is_synthetic == is_syn)
     )
     if not include_duplicates:
@@ -610,7 +728,10 @@ def list_feedback(
     if repurchase:
         q = q.filter(FeedbackAnalysis.repurchase_intention == repurchase)
 
-    rows = q.order_by(FeedbackRecord.id.desc()).all()
+    q = q.order_by(FeedbackRecord.id.desc())
+    if not search.strip() and not context.strip() and not journey_stage:
+        q = q.limit(limit)
+    rows = q.all()
 
     results = []
     search_l = search.strip().lower()
@@ -906,6 +1027,7 @@ def export_results(
     rows = (
         db.query(FeedbackRecord, FeedbackAnalysis)
         .outerjoin(FeedbackAnalysis, FeedbackAnalysis.feedback_id == FeedbackRecord.id)
+        .options(defer(FeedbackAnalysis.embedding_json))
         .filter(FeedbackRecord.is_synthetic == is_syn)
         .order_by(FeedbackRecord.id.asc())
         .all()

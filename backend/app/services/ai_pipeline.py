@@ -36,12 +36,12 @@ SERVICE_CATEGORIES = [
     "General / Unspecified",
 ]
 
-_HASH_VEC = HashingVectorizer(n_features=256, alternate_sign=False, norm="l2", ngram_range=(1, 2))
+_HASH_VEC = HashingVectorizer(n_features=64, alternate_sign=False, norm="l2", ngram_range=(1, 2))
 
 
 def compute_local_embedding(text: str) -> List[float]:
     vec = _HASH_VEC.transform([text]).toarray()[0]
-    return [round(float(x), 5) for x in vec]
+    return [round(float(x), 4) for x in vec]
 
 
 def _get_openai_client(api_key_override: Optional[str] = None) -> Optional[OpenAI]:
@@ -381,6 +381,10 @@ def analyze_records(
     errors = 0
     model_used = settings.OPENAI_MODEL if client else "local-nlp-analyzer"
 
+    existing_map = (
+        {a.feedback_id: a for a in db.query(FeedbackAnalysis).all()} if reanalyze else {}
+    )
+
     for rec in records:
         try:
             if client:
@@ -391,10 +395,8 @@ def analyze_records(
             else:
                 res = _analyze_with_local_nlp(rec)
 
-            existing = db.query(FeedbackAnalysis).filter(FeedbackAnalysis.feedback_id == rec.id).first()
-            if existing:
-                analysis = existing
-            else:
+            analysis = existing_map.get(rec.id)
+            if analysis is None:
                 analysis = FeedbackAnalysis(feedback_id=rec.id)
                 db.add(analysis)
 
@@ -426,6 +428,8 @@ def analyze_records(
             analysis.analyzed_at = datetime.utcnow()
             analysis.embedding_json = res.get("embedding") or compute_local_embedding(rec.cleaned_text)
             processed += 1
+            if processed % 500 == 0:
+                db.commit()
         except Exception:
             errors += 1
 
