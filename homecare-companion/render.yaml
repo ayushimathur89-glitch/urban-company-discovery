@@ -16,16 +16,8 @@ services:
         fromDatabase:
           name: homecare-companion-db
           property: connectionString
-      - key: APP_SECRET
-        generateValue: true
-  - type: pserv
-    name: homecare-companion-db
-    runtime: docker
+databases:
+  - name: homecare-companion-db
+    databaseName: homecare
+    user: homecare
     plan: basic-256mb
-    envVars:
-      - key: POSTGRES_DB
-        value: homecare
-      - key: POSTGRES_USER
-        value: homecare
-      - key: POSTGRES_PASSWORD
-        generateValue: true
