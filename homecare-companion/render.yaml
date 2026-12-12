@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: homecare-companion
+    runtime: python
+    rootDir: homecare-companion
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    plan: starter
+    envVars:
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: gpt-4o-mini
+      - key: DATABASE_URL
+        fromDatabase:
+          name: homecare-companion-db
+          property: connectionString
+databases:
+  - name: homecare-companion-db
+    databaseName: homecare
+    user: homecare
+    plan: basic-256mb
